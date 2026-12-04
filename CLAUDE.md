@@ -3,7 +3,7 @@
 ## Project Overview
 
 **Application:** Empower Plant (`empower_flutter`)
-**Version:** 9.25.0+1 (matches Sentry SDK version)
+**Version:** 10.7.0+1 (matches Sentry SDK version)
 **Purpose:** Production-ready Flutter e-commerce app with comprehensive Sentry instrumentation demonstrating best practices for error monitoring, performance tracking, session replay, and user feedback.
 
 **Type:** Full-featured plant shopping app + Sentry demo platform
@@ -24,7 +24,7 @@
 - Sentry config: DSN, ORG, PROJECT, AUTH_TOKEN required
 
 ### Version Management
-- **Format:** `package@version+build` (e.g., `com.example.empower_flutter@9.25.0+1`)
+- **Format:** `package@version+build` (e.g., `com.example.empower_flutter@10.7.0+1`)
 - Version source: `pubspec.yaml`
 - Must match Sentry SDK version for consistency
 - Distribution set to build number (currently `'1'`)
@@ -84,24 +84,25 @@ demo.sh                          # Unified build script for all platforms
 
 ### Core Dependencies
 ```yaml
-Flutter SDK: >= 3.22.0 < 4.0.0
-Dart SDK: >= 3.5.0 < 4.0.0
+Flutter SDK: >= 3.44.0 < 4.0.0   # required by Sentry 10.x
+Dart SDK: >= 3.12.0 < 4.0.0
 
 # Sentry
-sentry_flutter: ^9.25.0          # Main SDK
-sentry_dio: ^9.25.0             # HTTP client integration
-sentry_file: ^9.25.0             # File I/O tracking
-sentry_logging: ^9.25.0          # Logging integration
+sentry_flutter: ^10.7.0          # Main SDK
+sentry_dio: ^10.7.0              # HTTP client integration
+sentry_file: ^10.7.0             # File I/O tracking
+sentry_logging: ^10.7.0          # Logging integration
+sentry_dart_plugin: ^3.6.0       # (dev) symbol/source upload
 
 # State Management & Utils
 provider: ^6.1.5                 # State management
-flutter_dotenv: ^6.0.1           # Environment variables
-dio: ^5.10.0                     # HTTP client
+flutter_dotenv: ^6.0.2           # Environment variables
+dio: ^5.11.1                     # HTTP client
 logging: ^1.3.0                  # Structured logging
 
 # Web View feature
 webview_flutter: ^4.14.1         # In-app WebView (Android/iOS)
-url_launcher: ^6.3.1             # Desktop fallback (system browser)
+url_launcher: ^6.3.3             # Desktop fallback (system browser)
 web: ^1.1.1                      # Flutter web iframe support
 ```
 
@@ -128,9 +129,9 @@ web: ^1.1.1                      # Flutter web iframe support
 // Sampling (100% for demo)
 sampleRate: 1.0                         # All errors captured
 tracesSampleRate: 1.0                   # All performance traces
-profilesSampleRate: 1.0                 # All profiling (iOS/macOS/Android)
+// profilesSampleRate: REMOVED in SDK 10 (Flutter SDK no longer profiles)
 
-// Span Streaming API (stable since SDK 9.23.0)
+// Span Streaming API (default in SDK 10)
 traceLifecycle: SentryTraceLifecycle.stream  # Send each span as it finishes
 // NOTE: mutually-exclusive switch. In `stream` mode manual spans MUST use the
 // `Sentry.startSpan` / `startSpanSync` callback API; the legacy
@@ -139,6 +140,9 @@ traceLifecycle: SentryTraceLifecycle.stream  # Send each span as it finishes
 // Session Replay (100% for demo)
 replay.onErrorSampleRate: 1.0           # All error sessions
 replay.sessionSampleRate: 1.0           # All normal sessions
+replay.enableWebReplay: true            # Experimental Flutter Web replay
+replay.networkDetailAllowUrls: ['empower-plant.com']  # Request/response in replay (Android)
+captureNativeFailedRequests: true       # Opt-in since SDK 10 (iOS/macOS)
 
 // Performance Tracking
 enableAutoPerformanceTracing: true      # Automatic spans
@@ -162,8 +166,8 @@ appHangTimeoutInterval: Duration(seconds: 2)  # iOS/macOS hang detection
 enableWatchdogTerminationTracking: true # iOS/macOS watchdog
 
 // Logging & Metrics
-enableLogs: true                        # Structured logs to Sentry
-enableMetrics: true                     # Custom metrics support
+// enableLogs / enableMetrics: REMOVED in SDK 10 — logs & metrics always on
+LoggingIntegration(minSentryLogLevel: Level.INFO)  # package:logging → Sentry logs
 maxBreadcrumbs: 100                     # Breadcrumb limit
 enableAutoNativeBreadcrumbs: true       # Native breadcrumbs
 
@@ -281,8 +285,8 @@ final log = Logger('ComponentName');
 // Usage with Sentry.logger.fmt (captures to Sentry)
 Sentry.logger.fmt.info('User %s clicked button', [userId],
   attributes: {
-    'user_id': SentryLogAttribute.string(userId),
-    'button_name': SentryLogAttribute.string('checkout'),
+    'user_id': SentryAttribute.string(userId),
+    'button_name': SentryAttribute.string('checkout'),
   }
 );
 
@@ -382,7 +386,7 @@ await client.get(Uri.parse('https://example.com'));
 ```bash
 SENTRY_AUTH_TOKEN=sntryu_xxx              # Sentry auth token
 SENTRY_DSN=https://xxx@xxx.ingest.sentry.io/xxx
-SENTRY_RELEASE=com.example.empower_flutter@9.25.0+1
+SENTRY_RELEASE=com.example.empower_flutter@10.7.0+1   # demo.sh overrides this from pubspec.yaml for builds
 SENTRY_ENVIRONMENT=development            # development/staging/production
 SENTRY_ORG=your-org-slug
 SENTRY_PROJECT=your-project-slug
@@ -406,8 +410,15 @@ SENTRY_SIZE_ANALYSIS_ENABLED=true         # Optional: enable size tracking
 - Type Error - Type mismatch
 
 **Native Errors:**
-- C++ Segfault - Native crash via method channel
-- Kotlin Exception - Android-only native exception
+- Native Crash (drawer) - real crash via `SentryFlutter.nativeCrash()` (Android/iOS/macOS); reported on next launch
+- Kotlin Exception - Android-only native exception (startup)
+
+**Custom Domain Exceptions (`lib/errors.dart`):**
+- `ProductCatalogException` - catalog request/parse failure (thrown from the product grid)
+- `ProductDataException` - malformed product payload (warning, product skipped)
+- `CheckoutException` - checkout backend failure, with `cart.json` attachment
+- `PromoCodeException` - rejected promo code (warning)
+- All are enriched in `beforeSend` with an `error.domain` tag + context card
 
 ### Performance Issues (Auto-triggered on Home)
 
@@ -603,9 +614,9 @@ SENTRY_SIZE_ANALYSIS_ENABLED=true
 - **GitHub (Sentry SDK):** `https://github.com/getsentry/sentry-dart`
 
 ### Important Version Numbers
-- **App Version:** 9.25.0+1
-- **Flutter SDK:** >= 3.22.0
-- **Sentry SDK:** ^9.25.0
+- **App Version:** 10.7.0+1
+- **Flutter SDK:** >= 3.44.0 (iOS 15 / macOS 12 / Android API 24, Swift Package Manager — no CocoaPods)
+- **Sentry SDK:** ^10.7.0
 
 ### File Locations
 - **Config:** `.env`, `lib/se_config.dart`, `pubspec.yaml`
@@ -620,4 +631,4 @@ SENTRY_SIZE_ANALYSIS_ENABLED=true
 
 *Last Updated: Session creating this CLAUDE.md*
 *Current Branch: feature/comprehensive-sentry-integration*
-*App Version: 9.25.0+1*
+*App Version: 10.7.0+1*

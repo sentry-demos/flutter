@@ -9,6 +9,7 @@ import 'models/cart_state_model.dart';
 import 'product_details.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 import 'backend_config.dart';
+import 'errors.dart';
 import 'platform/platform_info.dart';
 import 'platform/file_io_demo.dart';
 import 'sentry_setup.dart';
@@ -29,16 +30,87 @@ class _ItemListState extends State<ItemsList> {
   var client = SentryHttpClient();
   final channel = const MethodChannel('example.flutter.sentry.io');
 
-  Future<ResponseData> fetchShopItems() async {
-    try {
-      // Resolve the products endpoint at request time so the OTLP journey
-      // (which switches BackendConfig.base) targets flask-otlp instead.
-      final response = await client.get(Uri.parse(BackendConfig.products));
-      // Simulate full response processing
-      final data = ResponseData.fromJson((jsonDecode(response.body)));
+  Future<ResponseData> fetchShopItems() {
+    // Resolve the products endpoint at request time so the OTLP journey
+    // (which switches BackendConfig.base) targets flask-otlp instead.
+    final endpoint = BackendConfig.products;
+    final stopwatch = Stopwatch()..start();
+
+    // Parent is the active route span (the screen's ui.load), so the catalog
+    // load, its http.client child and the parse step nest under the screen.
+    return Sentry.startSpan('products.load', (span) async {
+      span.setAttribute('sentry.op', SentryAttribute.string('function'));
+      span.setAttribute('backend.base', SentryAttribute.string(BackendConfig.base));
+
+      final response = await client.get(Uri.parse(endpoint));
+      if (response.statusCode != 200) {
+        _recordCatalogLoad(stopwatch, 'http_error', response.statusCode);
+        throw ProductCatalogException(
+          'Product catalog request failed with status ${response.statusCode}',
+          endpoint: endpoint,
+          statusCode: response.statusCode,
+        );
+      }
+
+      final data = Sentry.startSpanSync('products.parse', (parse) {
+        parse.setAttribute('sentry.op', SentryAttribute.string('serialize'));
+        parse.setAttribute('response.size', SentryAttribute.int(response.bodyBytes.length));
+        try {
+          final decoded = jsonDecode(response.body) as List<dynamic>;
+          final valid = decoded.where(_isValidProduct).toList();
+          parse.setAttribute('products.received', SentryAttribute.int(decoded.length));
+          parse.setAttribute('products.valid', SentryAttribute.int(valid.length));
+          return ResponseData.fromJson(valid);
+        } on FormatException catch (e) {
+          throw ProductCatalogException(
+            'Product catalog response was not valid JSON',
+            endpoint: endpoint,
+            statusCode: response.statusCode,
+            cause: e,
+          );
+        }
+      });
+
+      span.setAttribute('products.count', SentryAttribute.int(data.getLength()));
+      _recordCatalogLoad(stopwatch, 'ok', response.statusCode, count: data.getLength());
       return data;
-    } catch (e) {
-      rethrow;
+    });
+  }
+
+  /// Validates a product payload; malformed products are reported as a
+  /// warning-level [ProductDataException] and skipped instead of crashing the grid.
+  bool _isValidProduct(dynamic item) {
+    if (item is! Map<String, dynamic>) return false;
+    for (final field in const ['id', 'title', 'img', 'price']) {
+      if (item[field] == null) {
+        captureEmpowerException(
+          ProductDataException('Product is missing required field "$field"',
+              payload: item, field: field),
+          StackTrace.current,
+          level: SentryLevel.warning,
+        );
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _recordCatalogLoad(Stopwatch stopwatch, String result, int statusCode, {int count = 0}) {
+    stopwatch.stop();
+    final attributes = {
+      'result': SentryAttribute.string(result),
+      'backend.base': SentryAttribute.string(BackendConfig.base),
+      'http.status_code': SentryAttribute.int(statusCode),
+    };
+    Sentry.metrics.distribution('products.load_time', stopwatch.elapsedMilliseconds,
+        unit: SentryMetricUnit.millisecond, attributes: attributes);
+    if (result == 'ok') {
+      Sentry.metrics.gauge('products.catalog_size', count, attributes: attributes);
+      Sentry.logger.fmt.info('Loaded %s products in %sms', [count, stopwatch.elapsedMilliseconds],
+          attributes: {...attributes, 'products.count': SentryAttribute.int(count)});
+    } else {
+      Sentry.logger.fmt.error('Product catalog load failed with HTTP %s', [statusCode],
+          attributes: attributes);
     }
   }
 
@@ -76,8 +148,9 @@ class _ItemListState extends State<ItemsList> {
 
     // ERROR DEMONSTRATIONS (triggered asynchronously to not block UI)
     // Trigger various error types for Sentry demo
+    // (A real native crash lives in the drawer — "Native Crash" — since
+    // crashing here would kill the app on every launch.)
     Future.microtask(() async {
-      await _triggerCppSegfault();
       await _triggerKotlinException(); // Android only
       await _triggerDartException();
       await _triggerTimeoutException();
@@ -104,6 +177,9 @@ class _ItemListState extends State<ItemsList> {
       if (mounted) {
         SentryDisplayWidget.of(context).reportFullyDisplayed();
       }
+      // Close the app-start extension opened in main() (no-op after the
+      // first call, or on platforms without standalone app-start tracing).
+      SentryFlutter.finishExtendedAppStart();
     });
   }
 
@@ -165,24 +241,6 @@ class _ItemListState extends State<ItemsList> {
         print('JSON decode error: $e');
       }
     }
-  }
-
-  // Trigger C++ Segfault on startup
-  Future<void> _triggerCppSegfault() async {
-    await Sentry.startSpan('startup.cpp_segfault', (span) async {
-      span.setAttribute('sentry.op', SentryAttribute.string('error'));
-      span.setAttribute('plant_action', SentryAttribute.string('cpp_segfault'));
-      await Sentry.startSpan('Trigger C++ Segfault: Plant root failure', (child) async {
-        child.setAttribute('sentry.op', SentryAttribute.string('native.crash'));
-        child.setAttribute('triggered_on', SentryAttribute.string('startup'));
-        try {
-          await channel.invokeMethod('cppSegfault');
-        } catch (error, stackTrace) {
-          child.status = SentrySpanStatusV2.error;
-          await Sentry.captureException(error, stackTrace: stackTrace);
-        }
-      });
-    }, parentSpan: null);
   }
 
   // Trigger Kotlin Exception on startup (Android only)
@@ -467,7 +525,16 @@ class _ItemListState extends State<ItemsList> {
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.done) {
           if (snapshot.hasError) {
-            throw Exception("Error fetching shop data");
+            // Rethrow the typed catalog error with its original stack trace so
+            // Flutter's error handler reports it (enriched in beforeSend).
+            final error = snapshot.error;
+            Error.throwWithStackTrace(
+              error is ProductCatalogException
+                  ? error
+                  : ProductCatalogException('Error fetching shop data',
+                      endpoint: BackendConfig.products, cause: error),
+              snapshot.stackTrace ?? StackTrace.current,
+            );
           }
           return SingleChildScrollView(
             // Cap the catalog width and center it so wide web/desktop windows

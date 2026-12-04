@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
 import 'dart:async';
 import 'package:flutter/services.dart';
-// ignore: depend_on_referenced_packages
-import 'package:sentry/sentry.dart';
+import 'package:sentry_flutter/sentry_flutter.dart';
 import 'backend_config.dart';
 import 'main.dart';
 import 'platform/platform_info.dart';
@@ -122,6 +121,32 @@ class _DestinationViewState extends State<DestinationView> {
                   );
                 },
               ),
+              // Built-in Sentry feedback form (name/email/message + screenshot).
+              ListTile(
+                title: const Text('Send Feedback'),
+                onTap: () {
+                  Navigator.pop(context);
+                  Sentry.metrics.count('feedback.form_opened', 1);
+                  SentryFeedbackForm.show(context);
+                },
+              ),
+              // Real native (C/ObjC/JNI) crash via the Sentry native SDK. The
+              // app terminates; the crash is uploaded on the next launch.
+              if (isAndroid || isIOS || isMacOS)
+                ListTile(
+                  title: const Text('Native Crash'),
+                  onTap: () async {
+                    Navigator.pop(context);
+                    Sentry.logger.warn('User triggered a native crash', attributes: {
+                      'plant_action': SentryAttribute.string('native_crash'),
+                    });
+                    // No flush API in the Dart SDK: give the log a moment to
+                    // leave before the process dies (the crash itself is
+                    // persisted natively and sent on next launch).
+                    await Future<void>.delayed(const Duration(seconds: 2));
+                    await SentryFlutter.nativeCrash();
+                  },
+                ),
               // Platform-specific: ANR for Android, App Hang for iOS/macOS
               if (isAndroid)
                 ListTile(

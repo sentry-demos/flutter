@@ -8,6 +8,7 @@ import 'package:dio/dio.dart';
 import 'package:sentry_dio/sentry_dio.dart';
 import 'package:sentry_logging/sentry_logging.dart';
 import 'package:logging/logging.dart';
+import 'errors.dart';
 import 'platform/platform_info.dart';
 import 'se_config.dart';
 
@@ -40,11 +41,59 @@ String getRandomCustomerType() {
   }
 }
 
-FutureOr<SentryEvent?> beforeSend(SentryEvent event, Hint? hint) async {
+/// Extracts the build number from a release like `pkg@1.2.3+4` (→ `4`).
+String sentryDist(String? release) {
+  final plus = release?.lastIndexOf('+') ?? -1;
+  return plus >= 0 ? release!.substring(plus + 1) : '1';
+}
+
+/// Session-level feature flags. Each evaluation is recorded with
+/// [Sentry.addFeatureFlag] so error events carry a "Feature Flags" context and
+/// issues can be filtered/compared by flag value.
+final Map<String, bool> featureFlags = {};
+
+Future<void> evaluateFeatureFlags() async {
+  final random = Random();
+  featureFlags
+    ..['checkout.express_pay'] = random.nextBool()
+    ..['catalog.plant_care_tips'] = random.nextDouble() < 0.3
+    ..['promo.holiday_banner'] = true;
+  for (final flag in featureFlags.entries) {
+    await Sentry.addFeatureFlag(flag.key, flag.value);
+  }
+}
+
+/// Captures a typed Empower Plant domain error at [level], optionally with an
+/// extra attachment. Domain tag + context are added in [beforeSend].
+Future<SentryId> captureEmpowerException(
+  EmpowerException error,
+  StackTrace stackTrace, {
+  SentryLevel level = SentryLevel.error,
+  SentryAttachment? attachment,
+}) {
+  return Sentry.captureException(
+    error,
+    stackTrace: stackTrace,
+    withScope: (scope) {
+      scope.level = level;
+      if (attachment != null) scope.addAttachment(attachment);
+    },
+  );
+}
+
+FutureOr<SentryEvent?> beforeSend(SentryEvent event, Hint hint) async {
   // Add the se tag for engineer separation
   final tags = <String, String>{};
   if (event.tags != null) tags.addAll(event.tags!);
   tags['se'] = se;
+
+  // Enrich typed domain errors — whether captured manually or reported by
+  // Flutter's error handler — with an `error.domain` tag and a context card.
+  final throwable = event.throwable;
+  if (throwable is EmpowerException) {
+    tags['error.domain'] = throwable.domain;
+    event.contexts[throwable.domain] = throwable.sentryContext;
+  }
   event.tags = tags;
 
   // Add the se tag to the fingerprint for grouping by engineer
@@ -79,8 +128,9 @@ Future<void> initSentry({required VoidCallback appRunner}) async {
     options.release = sentryRelease;
     options.environment = sentryEnvironment;
 
-    // Set distribution to match build number for better symbol matching
-    options.dist = '1'; // Matches version 9.25.0+1
+    // Distribution = build number (the part after '+' in the release, e.g.
+    // "com.example.empower_flutter@10.7.0+1" → "1") for symbol matching.
+    options.dist = sentryDist(sentryRelease);
 
     // Debug settings (disabled for production to ensure proper symbol resolution)
     // Toggle on via --dart-define=SENTRY_DEBUG=true (or SENTRY_DEBUG=true in .env)
@@ -97,17 +147,15 @@ Future<void> initSentry({required VoidCallback appRunner}) async {
     // Capture 100% of performance traces (adjust in production based on volume)
     options.tracesSampleRate = 1.0;
 
-    // Span Streaming API (stable since SDK 9.23.0). Each span is sent to Sentry
-    // as soon as it finishes, instead of being buffered into a transaction
-    // envelope. NOTE: this is a mutually-exclusive switch — in `stream` mode the
-    // manual spans must use the `Sentry.startSpan` / `startSpanSync` callback API;
-    // the legacy `Sentry.startTransaction` / `startChild` APIs are no-ops here.
+    // Span Streaming API — the default in SDK 10.x, set explicitly for clarity.
+    // Each span is sent as soon as it finishes. In `stream` mode manual spans
+    // must use `Sentry.startSpan` / `startSpanSync` / `startInactiveSpan`; the
+    // legacy `Sentry.startTransaction` / `startChild` APIs are no-ops.
     options.traceLifecycle = SentryTraceLifecycle.stream;
 
-    // Enable profiling (relative to tracesSampleRate)
-    // Required for JSON Decoding, Image Decoding, and Frame Drop detection
-    // Profiling is available on iOS, macOS, and Android
-    options.profilesSampleRate = 1.0;
+    // NOTE: `profilesSampleRate` was removed in SDK 10.0 — the Flutter SDK no
+    // longer captures profiles (Android was never supported; iOS/macOS
+    // continuous profiling is in beta in 10.8).
 
     // ========================================
     // Session Replay Configuration
@@ -116,6 +164,12 @@ Future<void> initSentry({required VoidCallback appRunner}) async {
     options.replay.onErrorSampleRate = 1.0;
     // Capture 100% of normal sessions with replay (adjust in production)
     options.replay.sessionSampleRate = 1.0;
+    // Experimental Flutter Web replay (SDK 10.3+, CanvasKit/Skwasm renderers).
+    // ignore: experimental_member_use
+    options.replay.enableWebReplay = true;
+    // Show request/response details for backend calls in the replay's Network
+    // tab (Android only today). Bodies are captured because sendDefaultPii=true.
+    options.replay.networkDetailAllowUrls.addAll(['empower-plant.com']);
 
     // ========================================
     // Performance Tracking
@@ -180,6 +234,9 @@ Future<void> initSentry({required VoidCallback appRunner}) async {
     // HTTP Request Tracking
     // ========================================
     options.captureFailedRequests = true;
+    // SDK 10 made native (iOS/macOS URLSession) failed-request capture opt-in;
+    // keep the v9 behavior so native HTTP failures are still reported.
+    options.captureNativeFailedRequests = true;
     options.maxRequestBodySize = MaxRequestBodySize.medium;
 
     // Distributed tracing: attach `sentry-trace` + `baggage` headers to
@@ -197,18 +254,16 @@ Future<void> initSentry({required VoidCallback appRunner}) async {
       ]);
 
     // ========================================
-    // Logging Integration
+    // Logging & Metrics
     // ========================================
-    // Enable structured logs to be sent to Sentry
-    options.enableLogs = true;
-    // Integrate with dart logging package to capture Logger() calls
-    options.addIntegration(LoggingIntegration());
-
-    // ========================================
-    // Metrics Configuration
-    // ========================================
-    // Enable metrics to track counters, gauges, and distributions
-    options.enableMetrics = true;
+    // SDK 10: logs and metrics are always on (`enableLogs` / `enableMetrics`
+    // were removed). `package:logging` records are turned into breadcrumbs
+    // (>= INFO), error events (>= SEVERE) and Sentry structured logs (>= INFO).
+    options.addIntegration(LoggingIntegration(
+      minBreadcrumbLevel: Level.INFO,
+      minEventLevel: Level.SEVERE,
+      minSentryLogLevel: Level.INFO,
+    ));
 
     // ========================================
     // Privacy & PII
@@ -313,13 +368,15 @@ Future<void> initSentry({required VoidCallback appRunner}) async {
     scope.setContexts('release_info', {
       'release': sentryRelease ?? 'unknown',
       'environment': sentryEnvironment ?? 'unknown',
-      'dist': '1',
+      'dist': sentryDist(sentryRelease),
     });
 
     if (kDebugMode) {
       print('Sentry: Set customerType tag to: $customerType');
     }
   });
+
+  await evaluateFeatureFlags();
 
   // ========================================
   // HTTP Client Integration (Dio)

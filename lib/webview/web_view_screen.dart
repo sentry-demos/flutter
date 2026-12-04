@@ -66,7 +66,15 @@ class _WebViewScreenState extends State<WebViewScreen> {
     if (tx == null || tx.isEnded) return;
     tx.status = SentrySpanStatusV2.ok;
     tx.end();
+    _loadTimer.stop();
+    Sentry.metrics.distribution('webview.load_time', _loadTimer.elapsedMilliseconds,
+        unit: SentryMetricUnit.millisecond,
+        attributes: {'url': SentryAttribute.string(widget.url)});
+    Sentry.logger.fmt.info('Web View finished loading in %sms', [_loadTimer.elapsedMilliseconds],
+        attributes: {'url': SentryAttribute.string(widget.url)});
   }
+
+  final Stopwatch _loadTimer = Stopwatch()..start();
 
   @override
   void dispose() {
