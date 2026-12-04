@@ -23,8 +23,12 @@ This application demonstrates comprehensive Sentry integration with the latest S
 | **TTID Tracking** | ✅ Enabled | Mobile | Automatic |
 | **TTFD Tracking** | ✅ Enabled | Mobile | Manual reporting |
 | **Session Replay** | ✅ Enabled | Mobile | `replay.sessionSampleRate: 1.0` |
-| **Profiling** | ✅ Enabled | iOS/macOS | `profilesSampleRate: 1.0` |
-| **User Feedback** | ✅ Enabled | All | Custom dialog |
+| **Profiling** | ❌ Removed | — | Removed in SDK 10.0 (`profilesSampleRate` no longer exists) |
+| **User Feedback** | ✅ Enabled | All | Custom dialog + `SentryFeedbackForm` (drawer → Send Feedback) |
+| **Feature Flags** | ✅ Enabled | All | `Sentry.addFeatureFlag` (see `evaluateFeatureFlags`) |
+| **Custom Exceptions** | ✅ Enabled | All | `lib/errors.dart` — typed domain errors, enriched in `beforeSend` |
+| **App Start Extension** | ✅ Enabled | Android/iOS | `SentryFlutter.extendAppStart()` until catalog loads |
+| **Snapshots** | ✅ Enabled | CI/local | `./demo.sh snapshots` (golden tests → `sentry-cli snapshots upload`) |
 | **Breadcrumbs** | ✅ Enabled | All | Automatic + Manual |
 | **Screenshots** | ✅ Enabled | Mobile | `attachScreenshot: true` |
 | **View Hierarchy** | ✅ Enabled | Mobile | `attachViewHierarchy: true` |
@@ -296,8 +300,9 @@ https://sentry.io/organizations/<org>/projects/<project>/size-analysis/
 - ✅ Native crash symbolication
 
 ```dart
+// SDK 10: profiling was removed from the Flutter SDK (no replacement option).
 if (Platform.isIOS || Platform.isMacOS) {
-  options.profilesSampleRate = 1.0;
+  options.appHangTimeoutInterval = const Duration(seconds: 2);
 }
 ```
 
@@ -437,7 +442,6 @@ Before deploying to production:
   - `tracesSampleRate`: Consider 0.1-0.5 (10-50%)
   - `replay.sessionSampleRate`: Consider 0.01-0.1 (1-10%)
   - `replay.onErrorSampleRate`: Keep at 1.0 (100%)
-  - `profilesSampleRate`: Consider 0.1-0.5 (10-50%)
 
 - [ ] Configure proper release versioning
 - [ ] Set up alerts for critical errors

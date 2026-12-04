@@ -238,6 +238,16 @@ build_with_release() {
     # Load environment
     load_env
 
+    # pubspec.yaml is the single source of truth for the release. Export it so
+    # sentry_dart_plugin (which reads SENTRY_RELEASE/SENTRY_DIST from the env)
+    # uploads symbols/sources under the SAME release the app reports — a stale
+    # SENTRY_RELEASE in .env would otherwise orphan them.
+    local version
+    version=$(get_version)
+    export SENTRY_RELEASE="$(get_release_name)"
+    export SENTRY_DIST="${version##*+}"
+    print_info "Sentry release: $SENTRY_RELEASE (dist $SENTRY_DIST)"
+
     # Check Flutter
     check_flutter
 
@@ -281,6 +291,9 @@ build_with_release() {
     # Upload debug symbols (for release builds)
     if [ "$build_type" = "release" ]; then
         upload_symbols
+        if [ "${SENTRY_SNAPSHOTS_ENABLED:-true}" = "true" ]; then
+            upload_snapshots || print_warning "Snapshot upload failed (continuing)"
+        fi
         finalize_release
     fi
 
@@ -766,6 +779,42 @@ upload_size_analysis() {
 }
 
 # ============================================================================
+# SNAPSHOTS (visual diffing)
+# ============================================================================
+# Renders key screens via golden tests (test/snapshots/) and uploads the PNGs +
+# JSON metadata to Sentry Snapshots, which diffs them against the base build.
+# Docs: https://docs.sentry.io/platforms/dart/guides/flutter/snapshots/
+SNAPSHOT_DIR="test/snapshots/goldens"
+
+upload_snapshots() {
+    print_header "Generating & Uploading Snapshots"
+
+    if ! check_sentry_cli; then
+        print_warning "Skipping snapshots (sentry-cli not found)"
+        return 1
+    fi
+
+    rm -rf "$SNAPSHOT_DIR"
+    if ! $FLUTTER_CMD test --update-goldens --run-skipped --tags snapshot test/snapshots/; then
+        print_error "Snapshot tests failed"
+        return 1
+    fi
+    print_success "Generated $(ls "$SNAPSHOT_DIR"/*.png 2>/dev/null | wc -l | tr -d ' ') snapshot(s) in $SNAPSHOT_DIR"
+
+    local app_id="com.example.$(get_package_name)"
+    if sentry-cli snapshots upload "$SNAPSHOT_DIR" \
+        --app-id "$app_id" \
+        --org "${SENTRY_ORG}" \
+        --project "${SENTRY_PROJECT}"; then
+        print_success "Snapshots uploaded (app-id: $app_id)"
+        print_info "View: https://${SENTRY_ORG}.sentry.io/explore/releases/?tab=snapshots"
+    else
+        print_error "Snapshot upload failed"
+        return 1
+    fi
+}
+
+# ============================================================================
 # BUILD DISTRIBUTION
 # ============================================================================
 # Uploads a built app to Sentry Build Distribution (and size analysis) using
@@ -931,6 +980,7 @@ COMMANDS:
   run <platform>                   Run app and create deploy
   upload-size <file> <platform>    Upload size analysis to Sentry
   distribute <platform> [file]     Upload a build to Sentry Build Distribution
+  snapshots                        Render screen snapshots and upload to Sentry
   verify                           Verify setup configuration
   help                             Show this help message
 
@@ -976,9 +1026,11 @@ RELEASE MANAGEMENT:
   2. Creates release: com.example.empower_flutter@1.0.0+2
   3. Associates commits with release (--auto)
   4. Builds the application
-  5. Uploads debug symbols
-  6. Finalizes the release
-  7. Creates deploy record when app runs
+  5. Uploads debug symbols, Dart obfuscation map and sources
+     (ProGuard mapping is uploaded by the Sentry Android Gradle plugin)
+  6. Generates + uploads Snapshots (disable: SENTRY_SNAPSHOTS_ENABLED=false)
+  7. Finalizes the release
+  8. Creates deploy record when app runs
 
 ENVIRONMENT:
   Configure in .env file:
@@ -1047,6 +1099,12 @@ main() {
             distribute_build "$2" "$3"
             ;;
 
+        snapshots)
+            load_env
+            check_flutter
+            upload_snapshots
+            ;;
+
         verify)
             verify_setup
             ;;
@@ -1065,6 +1123,7 @@ main() {
             echo "  run          - Run app and create deploy"
             echo "  upload-size  - Upload size analysis"
             echo "  distribute   - Upload build to Sentry Build Distribution"
+            echo "  snapshots    - Render + upload screen snapshots"
             echo "  verify       - Verify setup"
             echo "  help         - Show detailed help"
             echo ""

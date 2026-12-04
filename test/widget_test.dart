@@ -1,34 +1,39 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:provider/provider.dart';
 
-import 'package:empower_flutter/main.dart';
+import 'package:empower_flutter/errors.dart';
 import 'package:empower_flutter/models/cart_state_model.dart';
+import 'package:empower_flutter/product_details.dart';
+import 'package:empower_flutter/sentry_setup.dart';
+
+ProductArguments _product(int id, int price) =>
+    ProductArguments(id, 'Plant $id', 'desc', 'plant.png', price, callback: (_) {});
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(
-      ChangeNotifierProvider(create: (_) => CartModel(), child: MyApp()),
-    );
+  test('CartModel tracks quantities and subtotal', () {
+    final cart = CartModel()
+      ..add(_product(1, 10))
+      ..add(_product(1, 10))
+      ..add(_product(2, 25));
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+    expect(cart.computeNumItems(), 3);
+    expect(cart.computeNumUniqueItems(), 2);
+    expect(cart.computeSubtotal(), 45);
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+    cart.deleteItemById('1');
+    expect(cart.computeNumItems(), 1);
+  });
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+  test('sentryDist extracts the build number from the release', () {
+    expect(sentryDist('com.example.empower_flutter@10.7.0+3'), '3');
+    expect(sentryDist('com.example.empower_flutter@10.7.0'), '1');
+    expect(sentryDist(null), '1');
+  });
+
+  test('EmpowerException exposes domain and context', () {
+    const error = CheckoutException('failed',
+        statusCode: 500, itemCount: 2, orderTotal: 42.5, endpoint: '/checkout');
+    expect(error.domain, 'checkout');
+    expect(error.sentryContext['status_code'], 500);
+    expect(error.toString(), contains('CheckoutException'));
   });
 }

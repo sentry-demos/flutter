@@ -1,0 +1,6 @@
+# Snapshot (golden image) tests only run when explicitly requested:
+#   flutter test --update-goldens --tags snapshot test/snapshots/
+# (or ./demo.sh snapshots). A plain `flutter test` skips them.
+tags:
+  snapshot:
+    skip: "Snapshot tests run via ./demo.sh snapshots (--run-skipped)"

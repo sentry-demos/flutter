@@ -7,6 +7,7 @@ import 'package:sentry/sentry.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 import 'package:logging/logging.dart';
 import 'backend_config.dart';
+import 'errors.dart';
 import 'sentry_setup.dart';
 import 'se_config.dart';
 
@@ -39,6 +40,17 @@ class _CheckoutViewState extends State<CheckoutView> {
 
     if (code.isEmpty) return;
 
+    await Sentry.startSpan('promo.apply', (span) async {
+      span.setAttribute('sentry.op', SentryAttribute.string('promo.validate'));
+      span.setAttribute('promo.code', SentryAttribute.string(code));
+      await _applyPromoCode(code);
+      // The promo service always rejects codes in this demo.
+      span.status = SentrySpanStatusV2.error;
+      span.setAttribute('promo.result', SentryAttribute.string('expired'));
+    });
+  }
+
+  Future<void> _applyPromoCode(String code) async {
     // Track promo code application attempt with metrics
     Sentry.metrics.count(
       'promo_code_attempts',
@@ -95,6 +107,14 @@ class _CheckoutViewState extends State<CheckoutView> {
     // Also use legacy logger for backwards compatibility (info level since this is expected behavior)
     _log.info("failed to apply promo code: HTTP 410 | body: $errorBody");
 
+    // Report the rejection as a warning-level issue with a typed exception.
+    try {
+      throw PromoCodeException('Provided coupon code has expired.',
+          code: code, reason: 'expired');
+    } on PromoCodeException catch (error, stackTrace) {
+      await captureEmpowerException(error, stackTrace, level: SentryLevel.warning);
+    }
+
     // Update UI with error message
     setState(() {
       _promoErrorMessage = "Unknown error applying promo code";
@@ -115,10 +135,44 @@ class _CheckoutViewState extends State<CheckoutView> {
 
     var client = SentryHttpClient();
 
-    void completeCheckout(var key) async {
+    void showCheckoutError(SentryId eventId) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: Colors.red[400],
+          duration: Duration(seconds: 2),
+          content: Container(
+            height: 30.0,
+            alignment: Alignment(0.0, 0.0),
+            child: Text("We're having some trouble :(",
+                style: TextStyle(fontSize: 18, color: Colors.white)),
+          ),
+        ),
+      );
+      showUserFeedbackDialog(context, eventId);
+    }
+
+    Future<void> completeCheckout() => Sentry.startSpan('checkout.submit', (span) async {
+      final numItems = args?.numItems ?? 0;
+      final total = (subTotal ?? 0) * (1 + salesTax);
+      span.setAttribute('sentry.op', SentryAttribute.string('checkout'));
+      span.setAttribute('cart.num_items', SentryAttribute.int(numItems));
+      span.setAttribute('cart.subtotal', SentryAttribute.double(subTotal ?? 0));
+      span.setAttribute('order.total', SentryAttribute.double(total));
+      span.setAttribute('flag.checkout.express_pay',
+          SentryAttribute.bool(featureFlags['checkout.express_pay'] ?? false));
+
+      Sentry.startSpanSync('checkout.validate_cart', (validate) {
+        validate.setAttribute('sentry.op', SentryAttribute.string('validation'));
+        if (numItems == 0) {
+          validate.status = SentrySpanStatusV2.error;
+          Sentry.logger.warn('Checkout submitted with an empty cart');
+        }
+      });
+
       // Track checkout attempt with metrics
       Sentry.metrics.count('checkout_attempts', 1, attributes: {
-        'num_items': SentryAttribute.int(args?.numItems ?? 0),
+        'num_items': SentryAttribute.int(numItems),
       });
 
       // Log checkout start
@@ -176,6 +230,7 @@ class _CheckoutViewState extends State<CheckoutView> {
         );
 
         if (checkoutResult.statusCode != 200) {
+          span.status = SentrySpanStatusV2.error;
           // Track checkout failure
           Sentry.metrics.count('checkout_failures', 1, attributes: {
             'status_code': SentryAttribute.int(checkoutResult.statusCode),
@@ -188,56 +243,54 @@ class _CheckoutViewState extends State<CheckoutView> {
             [checkoutResult.statusCode],
             attributes: {
               'http_status': SentryAttribute.int(checkoutResult.statusCode),
-              'num_items': SentryAttribute.int(args?.numItems ?? 0),
+              'num_items': SentryAttribute.int(numItems),
               'subtotal': SentryAttribute.double(subTotal ?? 0.0),
               'latency_ms': SentryAttribute.int(latency),
             },
           );
-          Sentry.runZonedGuarded(
-            () async {
-              // Show error to user
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  backgroundColor: Colors.red[400],
-                  duration: Duration(seconds: 2),
-                  content: Container(
-                    height: 30.0,
-                    alignment: Alignment(0.0, 0.0),
-                    child: RichText(
-                      text: TextSpan(
-                        children: [
-                          TextSpan(
-                            text: "We're having some trouble :(",
-                            style: TextStyle(fontSize: 18),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              );
-              // Capture message and context
-              final eventId = await Sentry.captureMessage(
-                'Checkout endpoint failed with status: \\${checkoutResult.statusCode}',
-                level: SentryLevel.error,
-              );
-              // Show user feedback dialog
-              if (mounted) {
-                // ignore: use_build_context_synchronously
-                showUserFeedbackDialog(context, eventId);
-              }
-            },
-            (error, stackTrace) {
-              Sentry.captureException(error, stackTrace: stackTrace);
-            },
-          );
+
+          // Typed exception + the order payload as an attachment, so the
+          // issue shows exactly which cart the backend rejected.
+          SentryId eventId;
+          try {
+            throw CheckoutException(
+              'Checkout endpoint failed with status ${checkoutResult.statusCode}',
+              statusCode: checkoutResult.statusCode,
+              itemCount: numItems,
+              orderTotal: total,
+              endpoint: BackendConfig.checkout,
+            );
+          } on CheckoutException catch (error, stackTrace) {
+            eventId = await captureEmpowerException(
+              error,
+              stackTrace,
+              attachment: SentryAttachment.fromIntList(
+                utf8.encode(jsonEncode({'items': orderPayload, 'quantities': quantity})),
+                'cart.json',
+                contentType: 'application/json',
+              ),
+            );
+          }
+          showCheckoutError(eventId);
           if (kDebugMode) {
             print(
               "${checkoutResult.statusCode} + ${checkoutResult.reasonPhrase}",
             );
           }
+        } else {
+          Sentry.metrics.count('checkout_success', 1, attributes: {
+            'num_items': SentryAttribute.int(numItems),
+          });
+          Sentry.metrics.distribution('checkout.order_value', total,
+              unit: 'usd', attributes: {'num_items': SentryAttribute.int(numItems)});
+          Sentry.logger.fmt.info('Order placed: %s items, total %s',
+              [numItems, total.toStringAsFixed(2)], attributes: {
+            'order.total': SentryAttribute.double(total),
+            'num_items': SentryAttribute.int(numItems),
+          });
         }
       } catch (error, stackTrace) {
+        span.status = SentrySpanStatusV2.error;
         // Track exception
         Sentry.metrics.count('checkout_exceptions', 1, attributes: {
           'error_type': SentryAttribute.string(error.runtimeType.toString()),
@@ -254,45 +307,15 @@ class _CheckoutViewState extends State<CheckoutView> {
           },
         );
 
-        Sentry.runZonedGuarded(
-          () async {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                backgroundColor: Colors.red[400],
-                duration: Duration(seconds: 2),
-                content: Container(
-                  height: 30.0,
-                  alignment: Alignment(0.0, 0.0),
-                  child: RichText(
-                    text: TextSpan(
-                      children: [
-                        TextSpan(
-                          text: "We're having some trouble :(",
-                          style: TextStyle(fontSize: 18),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
-            final eventId = await Sentry.captureException(
-              error,
-              stackTrace: stackTrace,
-            );
-            if (mounted) {
-              // ignore: use_build_context_synchronously
-              showUserFeedbackDialog(context, eventId);
-            }
-          },
-          (err, st) {
-            Sentry.captureException(err, stackTrace: st);
-          },
+        final eventId = await Sentry.captureException(
+          error,
+          stackTrace: stackTrace,
         );
+        showCheckoutError(eventId);
       } finally {
         client.close();
       }
-    }
+    });
 
     return Scaffold(
       key: key,
@@ -442,7 +465,7 @@ class _CheckoutViewState extends State<CheckoutView> {
                         message: "User clicked checkout.",
                       ),
                     );
-                    completeCheckout(key);
+                    completeCheckout();
                   },
                   child: Text('Place your order'),
                 ),

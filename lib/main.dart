@@ -39,6 +39,11 @@ Future<void> main() async {
   await initSentry(
     appRunner: () {
       log.info('Running app');
+      // Keep the standalone `app.start` span open past the first frame until
+      // the product catalog has loaded (finished in ItemsList), so app start
+      // reflects when the app is actually usable. Must be called before the
+      // first frame; the SDK drops the extension after a 30s deadline.
+      SentryFlutter.extendAppStart();
       runApp(
         DefaultAssetBundle(
           bundle: SentryAssetBundle(),
@@ -62,7 +67,7 @@ class MyApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    log.info('Building MyApp');
+    log.fine('Building MyApp');
     return MaterialApp(
       navigatorKey: navigatorKey,
       navigatorObservers: [
@@ -148,6 +153,10 @@ class _HomePageState extends State<HomePage> {
     if (widget.backendBase != null) {
       _previousBackendBase = BackendConfig.base;
       BackendConfig.base = widget.backendBase!;
+      Sentry.logger.info('Switched backend journey', attributes: {
+        'backend.base': SentryAttribute.string(widget.backendBase!),
+        'backend.previous': SentryAttribute.string(_previousBackendBase!),
+      });
     }
     // Intentionally perform a long-running regex operation on the main thread to trigger Sentry performance issue
     try {
@@ -212,7 +221,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
-    log.info('Building HomePage with index: ���_currentIndex');
+    log.fine('Building HomePage with index: $_currentIndex');
     return Scaffold(
       // No appBar
       body: SafeArea(
@@ -220,7 +229,7 @@ class _HomePageState extends State<HomePage> {
         child: IndexedStack(
           index: _currentIndex,
           children: allDestinations.map<Widget>((Destination destination) {
-            log.info('Building DestinationView: ���{destination.title}');
+            log.fine('Building DestinationView: ${destination.title}');
             return InstrumentedDestinationView(destination: destination);
           }).toList(),
         ),
@@ -229,13 +238,16 @@ class _HomePageState extends State<HomePage> {
         showSelectedLabels: true,
         currentIndex: _currentIndex,
         onTap: (int index) {
-          log.info('BottomNavigationBar tapped: ���index');
+          log.info('BottomNavigationBar tapped: $index');
+          Sentry.metrics.count('navigation.tab_switch', 1, attributes: {
+            'tab': SentryAttribute.string(allDestinations[index].title),
+          });
           setState(() {
             _currentIndex = index;
           });
         },
         items: allDestinations.map((Destination destination) {
-          log.info('BottomNavigationBarItem: ���{destination.title}');
+          log.fine('BottomNavigationBarItem: ${destination.title}');
           return BottomNavigationBarItem(
             icon: Icon(destination.icon),
             label: destination.title,
